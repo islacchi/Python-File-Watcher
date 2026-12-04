@@ -19,6 +19,7 @@ Path normalization:
 """
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import threading
 from logger import get_logger
@@ -74,6 +75,8 @@ class Database:
         # synchronization — without this lock, concurrent calls from the
         # watchdog, sweep, and heartbeat threads can corrupt connection state.
         self._db_lock = threading.Lock()
+        # >0 while a transaction() block is open → defers immediate commits
+        self._txn_guard = 0
 
         # Performance: WAL mode + relaxed sync for ~2-5x faster writes
         with self._db_lock:
@@ -259,15 +262,21 @@ class Database:
     # ------------------------------------------------------------------
 
     def _maybe_flush(self):
-            """
-            Lock ordering: always acquire _flush_lock before _db_lock.
-            """
-            with self._flush_lock:
-                self._write_count += 1
-                if self._write_count >= self._flush_interval:
-                    self._write_count = 0
-                    with self._db_lock:
-                        self.conn.commit()
+        """
+        Triggers a batch commit once the write threshold is reached.
+
+        Inside a transaction() block this returns immediately — the
+        group's own commit at the end is the only commit allowed, so
+        acquiring _flush_lock here would deadlock (non-reentrant).
+        """
+        if self._txn_guard:
+            return
+        with self._flush_lock:
+            self._write_count += 1
+            if self._write_count >= self._flush_interval:
+                self._write_count = 0
+                with self._db_lock:
+                    self.conn.commit()
 
     def _start_timer(self):
         """Start a background timer that flushes every 1 second."""
@@ -289,6 +298,8 @@ class Database:
 
     def _mark_dirty(self):
         """Call after every INSERT/UPDATE/DELETE to trigger batched commits."""
+        if self._txn_guard:
+            return  # inside transaction(): flush timer/commit handled at commit time
         self._maybe_flush()
         # Lazily start the timer on first write
         if self._flush_timer is None:
@@ -304,6 +315,51 @@ class Database:
         if self._flush_timer is not None:
             self._flush_timer.cancel()
             self._flush_timer = None
+
+    @contextmanager
+    def transaction(self):
+        """
+        Run a group of writes as ONE atomic transaction.
+
+        Holds ONLY _flush_lock for the group so the 1-second batch-flush
+        timer and worker-thread batches block (and their SQL joins this
+        transaction) until it finishes; _db_lock is taken per statement to
+        avoid deadlocking the non-reentrant lock the batch methods use.
+
+        Two hazards handled:
+         - Legacy python-sqlite3 keeps an uncommitted DML transaction open
+           between explicit commits; if one is pending when we enter, it is
+           committed first so BEGIN succeeds.
+         - upsert_config(immediate=True) must never commit mid-transaction
+           (a heartbeat/status write racing the group would finalize a
+           partial baseline), so a guard defers it to the batch flush.
+
+        A kill/rollback leaves ALL writes inside the block unapplied —
+        never a half-committed baseline.
+        """
+        self._flush_lock.acquire()
+        self._txn_guard += 1
+        try:
+            with self._db_lock:
+                try:
+                    self.conn.execute("BEGIN")
+                except sqlite3.OperationalError:
+                    # a batched DML transaction is already open — commit
+                    # it as its own write, then start the group cleanly
+                    self.conn.commit()
+                    self.conn.execute("BEGIN")
+            try:
+                yield self
+            except Exception:
+                with self._db_lock:
+                    self.conn.rollback()
+                raise
+            else:
+                with self._db_lock:
+                    self.conn.commit()
+        finally:
+            self._txn_guard -= 1
+            self._flush_lock.release()
 
     # ------------------------------------------------------------------
     # BATCH EVENT INSERT
@@ -381,11 +437,13 @@ class Database:
             """, (_normalize(path), size, mtime, md5_hash, now))
         self._mark_dirty()
 
-    def upsert_snapshots_batch(self, snapshots: list):
+    def upsert_snapshots_batch(self, snapshots: list, commit: bool = True):
         """
         Insert or update multiple snapshots in a single batch.
         Each item is a tuple (path, size, mtime, md5_hash).
         Paths are normalized to lowercase before storage.
+        commit=False defers the commit to the caller (paired with
+        transaction() for atomic multi-operation updates).
         """
         if not snapshots:
             return
@@ -401,7 +459,8 @@ class Database:
                     md5_hash  = excluded.md5_hash,
                     last_seen = excluded.last_seen
             """, [(_normalize(p), s, m, h, now) for p, s, m, h in snapshots])
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
 
     def delete_snapshot(self, path: str):
         """
@@ -414,9 +473,11 @@ class Database:
             )
         self._mark_dirty()
 
-    def delete_snapshots_batch(self, paths: list):
+    def delete_snapshots_batch(self, paths: list, commit: bool = True):
         """
         Delete multiple snapshots in a single batch.
+        commit=False defers the commit to the caller (paired with
+        transaction() for atomic multi-operation updates).
         """
         if not paths:
             return
@@ -425,7 +486,8 @@ class Database:
                 "DELETE FROM snapshots WHERE path = ?",
                 [(_normalize(p),) for p in paths]
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
 
     def get_all_snapshots(self) -> dict:
         """
@@ -546,7 +608,7 @@ class Database:
                     updated = excluded.updated
             """, (key, value, now))
 
-            if immediate:
+            if immediate and not self._txn_guard:
                 self.conn.commit()
 
         if not immediate:

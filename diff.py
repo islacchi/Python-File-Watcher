@@ -149,7 +149,9 @@ def scan_directory(watch_dir: str, watch_extensions: set, ignore_prefixes: list,
 def run_startup_diff(db: Database, config: configparser.ConfigParser) -> int:
     """
     Compares the saved SQLite snapshot against the actual current directory state.
-    Collects all changes into lists and commits them in three bulk operations.
+    Collects all changes into lists and commits them in ONE atomic
+    transaction (three bulk operations inside a single db.transaction()),
+    so the scan-before-watch baseline is all-or-nothing across a crash.
 
     Reads all filtering/settings from config. The comparison itself lives in
     _apply_diff so the periodic live resync reuses the exact same logic.
@@ -191,6 +193,7 @@ def _apply_diff(db: Database, old_snapshot: dict, current_snapshot: dict) -> int
 
     Returns the total number of offline changes detected.
     """
+    log.info("Diffing snapshots...")
 
     old_paths     = set(old_snapshot.keys())
     current_paths = set(current_snapshot.keys())
@@ -268,11 +271,16 @@ def _apply_diff(db: Database, old_snapshot: dict, current_snapshot: dict) -> int
             })
             snapshots_to_upsert.append((path, info["size"], info["mtime"], new_hash))
 
-    # Commit all changes in three bulk operations
-    db.delete_snapshots_batch(snapshots_to_delete)
-    db.log_events_batch(events_to_log)
-    db.upsert_snapshots_batch(snapshots_to_upsert)
-    db.flush()
+    # Commit all changes atomically — one transaction for the whole
+    # baseline update so a kill mid-scan never leaves it half-applied
+    # (events committed without the matching snapshot updates would make
+    # the next startup re-report these same files as fresh offline
+    # changes). Scans with nothing to change skip the transaction.
+    if events_to_log or snapshots_to_upsert or snapshots_to_delete:
+        with db.transaction():
+            db.delete_snapshots_batch(snapshots_to_delete, commit=False)
+            db.log_events_batch(events_to_log)
+            db.upsert_snapshots_batch(snapshots_to_upsert, commit=False)
 
     total_changes = len(events_to_log)
     log.info("Startup diff done. %d offline change(s) detected.", total_changes)
