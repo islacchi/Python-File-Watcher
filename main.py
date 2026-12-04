@@ -78,6 +78,41 @@ def start_heartbeat(db: Database, interval: int = 30):
     log.info("Heartbeat started (every %ds).", interval)
 
 
+def start_resync(db: Database, config, interval_minutes: int = 15):
+    """
+    Periodic self-healing scan: re-runs the snapshot diff while the watcher
+    is live so filesystem events that Windows silently dropped (known
+    ReadDirectoryChangesW buffer overflow under bulk operations — nothing
+    in user space can receive events the OS discarded) are reconciled as
+    (offline) events within interval_minutes, instead of only at restart.
+
+    interval_minutes <= 0 disables the loop (not recommended for network
+    shares, where overflow is most likely).
+    """
+    if interval_minutes <= 0:
+        log.warning("resync_interval = 0 — OS-dropped events will only be "
+                    "caught at the next restart.")
+        return
+
+    def _loop():
+        while not is_shutdown_requested():
+            time.sleep(interval_minutes * 60)
+            if is_shutdown_requested():
+                break
+            try:
+                total = run_startup_diff(db, config)
+                if total:
+                    log.info("Resync reconciled %d change(s) missed live "
+                             "(OS event buffer overflow).", total)
+            except Exception as e:
+                log.warning("Periodic resync failed: %s", e)
+
+    thread = threading.Thread(target=_loop, daemon=True, name="resync")
+    thread.start()
+    log.info("Periodic resync started every %dm — reconciles events the "
+             "OS may drop during bulk copies.", interval_minutes)
+
+
 def main():
     global _shutdown_requested
     _shutdown_requested = False
@@ -99,6 +134,7 @@ def main():
     retention  = config["storage"].getint("retention_days", 90)
     reconnect_delay     = config["watcher"].getint("reconnect_delay", 30)
     heartbeat_interval  = config["watcher"].getint("heartbeat_interval", 30)
+    resync_interval  = config["watcher"].getint("resync_interval", 15)
 
     # Step 2: set up logging
     os.makedirs(log_dir, exist_ok=True)
@@ -149,6 +185,9 @@ def main():
     # Step 8: heartbeat
     start_heartbeat(db, heartbeat_interval)
 
+    # Step 8b: periodic resync (reconciles OS-dropped events while live)
+    start_resync(db, config, resync_interval)
+
     # Step 9: live watcher
     handler = FileWatchHandler(db, config)
     log.info("Live watcher active. Press Ctrl+C to stop.")
@@ -158,6 +197,10 @@ def main():
         reconnect_delay=reconnect_delay,
         shutdown_flag=is_shutdown_requested,
     )
+
+    # Drain queued events before closing the DB so a trailing burst is
+    # fully written (bounded; stragglers reconverge via the next startup diff)
+    handler.drain()
 
     db.upsert_config("status", "offline")
     db.close()

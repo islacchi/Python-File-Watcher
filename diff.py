@@ -151,9 +151,8 @@ def run_startup_diff(db: Database, config: configparser.ConfigParser) -> int:
     Compares the saved SQLite snapshot against the actual current directory state.
     Collects all changes into lists and commits them in three bulk operations.
 
-    Both old_snapshot (from SQLite) and current_snapshot (from scan_directory)
-    use lowercase-normalized paths, so set operations never produce false
-    positives from case differences.
+    Reads all filtering/settings from config. The comparison itself lives in
+    _apply_diff so the periodic live resync reuses the exact same logic.
 
     Returns the total number of offline changes detected.
     """
@@ -177,6 +176,21 @@ def run_startup_diff(db: Database, config: configparser.ConfigParser) -> int:
         watch_dir, watch_ext, ignore_pfx, hash_algorithm, recursive,
         exclude_dirs=exclude_dirs, old_snapshot=old_snapshot
     )
+
+    return _apply_diff(db, old_snapshot, current_snapshot)
+
+
+def _apply_diff(db: Database, old_snapshot: dict, current_snapshot: dict) -> int:
+    """
+    Compares two full snapshots (stored vs. freshly scanned) and commits
+    the differences as events + snapshot updates. Extracted so the startup
+    diff and the periodic live resync share one implementation.
+
+    Both maps use lowercase-normalized paths, so set operations never
+    produce false positives from case differences.
+
+    Returns the total number of offline changes detected.
+    """
 
     old_paths     = set(old_snapshot.keys())
     current_paths = set(current_snapshot.keys())

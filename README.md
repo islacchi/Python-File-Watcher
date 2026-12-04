@@ -76,6 +76,7 @@ All settings live in `config.ini`. No code changes needed.
 | `recursive` | `[watcher]` | `true` | Watch subdirectories recursively |
 | `reconnect_delay` | `[watcher]` | `30` | Seconds to wait before retrying if drive goes offline |
 | `move_window` | `[watcher]` | `10` | Seconds to hold unmatched creates/deletes before confirming them as genuine events |
+| `resync_interval` | `[watcher]` | `15` | Minutes between automatic re-scans that reconcile events the OS silently dropped during bulk copies (`0` = disabled) |
 | `heartbeat_interval` | `[watcher]` | `5` | Seconds between heartbeat writes to the config table (used by Laravel UI health check) |
 | `watch_extensions` | `[filters]` | see file | Whitelist of file extensions to track |
 | `ignore_prefixes` | `[filters]` | `~$, .~, ~` | Filename prefixes to ignore (Office lock files) |
@@ -333,7 +334,7 @@ python query.py          [query.py]   → reads filelog.db directly
 
 - **SMB file write lag** — on UNC network shares, the `CREATE` event can fire before the file's contents are fully written over the network. The script retries hashing the new file up to 5 times with a 0.5 second delay to give the transfer time to complete before attempting hash-based move resolution.
 
-- **Bulk operations may cause missed live events (Windows)** — watchdog uses the `ReadDirectoryChangesW` API which has a fixed-size event buffer. If a large number of files change simultaneously (e.g. a bulk copy or mass rename), the buffer can overflow and watchdog will silently miss some live events. Any missed events will be detected and logged as `(offline)` variants on the next restart when the startup diff runs. This is an OS-level constraint with no workaround within the script.
+- **Bulk operations may cause missed live events (Windows)** — watchdog uses the `ReadDirectoryChangesW` API which has a fixed-size event buffer. If a large number of files change simultaneously (e.g. a bulk copy or mass rename), the buffer can overflow and Windows will silently discard events that no user-space code can receive. This is an OS-level constraint. The script minimizes it by keeping per-event handling off the dispatch thread, and the `resync_interval` scan reconciles whatever was dropped within that many minutes as `(offline)` events — no restart needed.
 
 - **Network drive hashing is slower than local** — MD5 hashing over a network connection is limited by network bandwidth, not disk speed. Pointing `watch_directory` to a specific subfolder rather than the drive root significantly reduces startup time.
 
